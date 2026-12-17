@@ -10,7 +10,7 @@ No window. No tray icon. No keyboard shortcut needed to trigger it.
 
 **Latest build: MouseHome v0.4 — Windows x64**
 
-[Download the latest Windows build from GitHub Actions](https://github.com/flywindto/MouseHome/actions/runs/49948315072)
+[Download the latest Windows build from GitHub Actions](https://github.com/flywindto/MouseHome/actions/workflows/build.yml)
 
 On the run page, find **Artifacts** and download **MouseHome-Windows-x64**. Extract the ZIP and keep \`MouseHome.exe\` and \`MouseHome.ini\` together.
 
