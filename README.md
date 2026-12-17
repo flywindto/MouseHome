@@ -1,16 +1,18 @@
 # MouseHome
 
-A tiny native Windows utility: rapidly wiggle the mouse to move the cursor to the center of the monitor currently containing it.
+A tiny native Windows utility. Rapidly wiggle the mouse to move the cursor to the center of the monitor currently containing it.
 
 ## Prototype behavior
 
-- Detects repeated direction reversals in a short gesture (initial tuning: 650 ms).
-- Requires at least 4 direction reversals and 240 pixels of accumulated movement.
+- Detects at least 4 clear direction reversals within 1 second.
+- Requires at least 120 pixels of accumulated pointer movement.
 - Moves the pointer to the geometric center of the current monitor.
-- For 1 second after centering, physical mouse movement is suppressed so the pointer stays centered.
-- Mouse clicks and wheel input remain enabled during that second; keyboard input is unaffected.
+- Blocks pointer movement immediately when the gesture is recognized.
+- Keeps physical mouse movement blocked for 1 second after the centering command succeeds.
+- Mouse clicks and wheel input remain available during takeover and lock.
+- Only MouseHome's own tagged SendInput centering event bypasses the hook.
 - Emergency exit: **Ctrl + Alt + F12**.
-- No window or tray icon in this first prototype.
+- No window or tray icon.
 
 ## Build and download
 
@@ -26,6 +28,6 @@ You do not need Visual Studio or a local compiler.
 
 ## Notes
 
-This is an early prototype and needs real-world testing. The gesture thresholds may need adjustment for different mouse sensitivities and screen resolutions.
+This is an early prototype and needs testing on real hardware, especially multi-monitor and mixed-DPI setups. The gesture thresholds may need tuning for different mouse sensitivities.
 
 The executable is not code-signed, so Windows SmartScreen may display a warning. The source is available in this repository.
