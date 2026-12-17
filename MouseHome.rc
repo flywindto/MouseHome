@@ -1,0 +1,29 @@
+#include <windows.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,5,0,0
+ PRODUCTVERSION 0,5,0,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", "MouseHome Project\0"
+            VALUE "FileDescription", "MouseHome - Mouse cursor centering utility\0"
+            VALUE "FileVersion", "0.5.0\0"
+            VALUE "InternalName", "MouseHome\0"
+            VALUE "OriginalFilename", "MouseHome.exe\0"
+            VALUE "ProductName", "MouseHome\0"
+            VALUE "ProductVersion", "0.5.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

@@ -22,8 +22,8 @@ typedef struct {
     DWORD lockDurationMs;
     double minVectorPixels;
     double minPathPixels;
+    double minSwingPixels;
     int minReversals;
-    double reversalDotThreshold;
 } MOUSEHOME_CONFIG;
 
 static MOUSEHOME_CONFIG g_config = {
@@ -31,9 +31,11 @@ static MOUSEHOME_CONFIG g_config = {
     1000,   /* LockDurationMs */
     5.0,    /* MinVectorPixels */
     120.0,  /* MinPathPixels */
-    4,      /* MinReversals */
-    -0.5    /* ReversalThreshold */
+    18.0,   /* MinSwingPixels */
+    3       /* MinReversals */
 };
+
+#define MAX_GESTURE_POINTS 256
 
 typedef enum {
     STATE_LISTENING = 0,
@@ -51,11 +53,9 @@ static UINT_PTR g_timerId = 0;
 /* Gesture sampling data. */
 static BOOL g_haveAnchor = FALSE;
 static POINT g_anchor = {0, 0};
-static BOOL g_havePreviousVector = FALSE;
-static double g_prevVX = 0.0;
-static double g_prevVY = 0.0;
+static POINT g_gesturePoints[MAX_GESTURE_POINTS];
+static int g_gesturePointCount = 0;
 static double g_pathLength = 0.0;
-static int g_reversals = 0;
 static ULONGLONG g_gestureStart = 0;
 
 
@@ -104,29 +104,29 @@ static BOOL BuildConfigPath(wchar_t *path, size_t pathCount)
 static void CreateDefaultConfigFile(const wchar_t *path)
 {
     static const char defaultConfig[] =
-        "; MouseHome configuration\n"
-        "; Edit these values, save the file, then restart MouseHome.\n"
-        "; Values outside the documented ranges fall back to built-in defaults.\n"
+        "\xEF\xBB\xBF"
+        "; MouseHome v0.5.0 配置文件\n"
+        "; 修改参数后保存文件，并重新启动 MouseHome。\n"
+        "; 超出允许范围的数值将自动使用程序默认值。\n"
         "\n"
         "[Gesture]\n"
-        "; Gesture recognition window in milliseconds (100-10000).\n"
+        "; 手势识别时间窗口，单位：毫秒（100-10000）。\n"
         "GestureWindowMs=1000\n"
         "\n"
-        "; Required clear direction reversals (1-20).\n"
-        "MinReversals=4\n"
+        "; 沿主要摆动方向检测到的有效转折次数（1-20）。\n"
+        "MinReversals=3\n"
         "\n"
-        "; Minimum accumulated pointer path in pixels (20-5000).\n"
+        "; 手势期间累计移动路径的最小长度，单位：像素（20-5000）。\n"
         "MinPathPixels=120\n"
         "\n"
-        "; Minimum length of an individual movement vector in pixels (1-100).\n"
+        "; 两次采样之间至少移动的距离，单位：像素（1-100）。\n"
         "MinVectorPixels=5\n"
         "\n"
-        "; Direction reversal dot-product threshold (-1.0 to 0.0).\n"
-        "; More negative values require a sharper reversal.\n"
-        "ReversalThreshold=-0.5\n"
+        "; 沿主要摆动方向确认一次转折所需的最小回摆距离，单位：像素（5-300）。\n"
+        "MinSwingPixels=18\n"
         "\n"
         "[Behavior]\n"
-        "; Mouse movement lock after successful centering, in milliseconds (100-10000).\n"
+        "; 鼠标归位成功后暂时锁定移动的时长，单位：毫秒（100-10000）。\n"
         "LockDurationMs=1000\n";
 
     HANDLE file;
@@ -254,7 +254,7 @@ static void LoadConfig(void)
 
     g_config.minReversals = (int)ReadLongSetting(
         configPath, L"Gesture", L"MinReversals",
-        L"4", 4, 1, 20);
+        L"3", 3, 1, 20);
 
     g_config.minPathPixels = ReadDoubleSetting(
         configPath, L"Gesture", L"MinPathPixels",
@@ -264,9 +264,9 @@ static void LoadConfig(void)
         configPath, L"Gesture", L"MinVectorPixels",
         L"5", 5.0, 1.0, 100.0);
 
-    g_config.reversalDotThreshold = ReadDoubleSetting(
-        configPath, L"Gesture", L"ReversalThreshold",
-        L"-0.5", -0.5, -1.0, 0.0);
+    g_config.minSwingPixels = ReadDoubleSetting(
+        configPath, L"Gesture", L"MinSwingPixels",
+        L"18", 18.0, 5.0, 300.0);
 
     g_config.lockDurationMs = (DWORD)ReadLongSetting(
         configPath, L"Behavior", L"LockDurationMs",
@@ -308,11 +308,8 @@ static void EnablePerMonitorDpiAwareness(void)
 static void ResetGesture(void)
 {
     g_haveAnchor = FALSE;
-    g_havePreviousVector = FALSE;
-    g_prevVX = 0.0;
-    g_prevVY = 0.0;
+    g_gesturePointCount = 0;
     g_pathLength = 0.0;
-    g_reversals = 0;
     g_gestureStart = 0;
 }
 
@@ -447,12 +444,138 @@ static BOOL BeginTakeover(void)
    All thresholds are loaded from MouseHome.ini.
    ========================================= */
 
+static void AddGesturePoint(int x, int y)
+{
+    /*
+       Keep a bounded history. When full, discard the oldest point so a
+       high-polling-rate mouse cannot grow the hook's working set forever.
+    */
+    if (g_gesturePointCount >= MAX_GESTURE_POINTS) {
+        memmove(
+            &g_gesturePoints[0],
+            &g_gesturePoints[1],
+            (MAX_GESTURE_POINTS - 1) * sizeof(g_gesturePoints[0]));
+        g_gesturePointCount = MAX_GESTURE_POINTS - 1;
+    }
+
+    g_gesturePoints[g_gesturePointCount].x = x;
+    g_gesturePoints[g_gesturePointCount].y = y;
+    ++g_gesturePointCount;
+}
+
+
+/*
+   Estimate the dominant movement axis with 2D principal-component analysis
+   (PCA), then count meaningful back-and-forth swings along that axis.
+
+   The axis is derived from the complete recent gesture, so it may be
+   horizontal, vertical, diagonal, or slightly tilted. Curved and irregular
+   paths are accepted; the pointer does not have to reverse direction sharply.
+*/
+static int CountDominantAxisReversals(void)
+{
+    int i;
+    double meanX = 0.0;
+    double meanY = 0.0;
+    double covarianceXX = 0.0;
+    double covarianceYY = 0.0;
+    double covarianceXY = 0.0;
+    double axisAngle;
+    double axisX;
+    double axisY;
+    double extreme;
+    double projection;
+    int direction = 0;
+    int reversals = 0;
+
+    if (g_gesturePointCount < 5)
+        return 0;
+
+    for (i = 0; i < g_gesturePointCount; ++i) {
+        meanX += (double)g_gesturePoints[i].x;
+        meanY += (double)g_gesturePoints[i].y;
+    }
+
+    meanX /= (double)g_gesturePointCount;
+    meanY /= (double)g_gesturePointCount;
+
+    for (i = 0; i < g_gesturePointCount; ++i) {
+        double dx = (double)g_gesturePoints[i].x - meanX;
+        double dy = (double)g_gesturePoints[i].y - meanY;
+
+        covarianceXX += dx * dx;
+        covarianceYY += dy * dy;
+        covarianceXY += dx * dy;
+    }
+
+    if (covarianceXX + covarianceYY <= 0.0)
+        return 0;
+
+    /*
+       The dominant eigenvector of a 2x2 covariance matrix is described by
+       this angle. The resulting unit vector is the gesture's main swing axis.
+    */
+    axisAngle = 0.5 * atan2(
+        2.0 * covarianceXY,
+        covarianceXX - covarianceYY);
+
+    axisX = cos(axisAngle);
+    axisY = sin(axisAngle);
+
+    projection =
+        ((double)g_gesturePoints[0].x - meanX) * axisX +
+        ((double)g_gesturePoints[0].y - meanY) * axisY;
+    extreme = projection;
+
+    /*
+       Hysteresis peak/valley detection:
+       a reversal is counted only after the pointer has moved at least
+       MinSwingPixels away from the previous extreme. Small hand tremors
+       and sensor noise therefore do not count as deliberate swings.
+    */
+    for (i = 1; i < g_gesturePointCount; ++i) {
+        projection =
+            ((double)g_gesturePoints[i].x - meanX) * axisX +
+            ((double)g_gesturePoints[i].y - meanY) * axisY;
+
+        if (direction == 0) {
+            if (projection - extreme >= g_config.minSwingPixels) {
+                direction = 1;
+                extreme = projection;
+            } else if (extreme - projection >= g_config.minSwingPixels) {
+                direction = -1;
+                extreme = projection;
+            }
+        } else if (direction > 0) {
+            if (projection > extreme) {
+                extreme = projection;
+            } else if (extreme - projection >= g_config.minSwingPixels) {
+                ++reversals;
+                direction = -1;
+                extreme = projection;
+            }
+        } else {
+            if (projection < extreme) {
+                extreme = projection;
+            } else if (projection - extreme >= g_config.minSwingPixels) {
+                ++reversals;
+                direction = 1;
+                extreme = projection;
+            }
+        }
+    }
+
+    return reversals;
+}
+
+
 static BOOL ProcessPhysicalMove(int x, int y)
 {
     ULONGLONG now = GetTickCount64();
     double dx;
     double dy;
     double length;
+    int reversals;
 
     /* First event establishes the origin and starts the time window. */
     if (!g_haveAnchor) {
@@ -460,6 +583,7 @@ static BOOL ProcessPhysicalMove(int x, int y)
         g_anchor.y = y;
         g_haveAnchor = TRUE;
         g_gestureStart = now;
+        AddGesturePoint(x, y);
         return FALSE;
     }
 
@@ -470,6 +594,7 @@ static BOOL ProcessPhysicalMove(int x, int y)
         g_anchor.y = y;
         g_haveAnchor = TRUE;
         g_gestureStart = now;
+        AddGesturePoint(x, y);
         return FALSE;
     }
 
@@ -484,23 +609,11 @@ static BOOL ProcessPhysicalMove(int x, int y)
     g_anchor.x = x;
     g_anchor.y = y;
     g_pathLength += length;
+    AddGesturePoint(x, y);
 
-    if (g_havePreviousVector) {
-        double dot = dx * g_prevVX + dy * g_prevVY;
-        double previousLength =
-            sqrt(g_prevVX * g_prevVX + g_prevVY * g_prevVY);
+    reversals = CountDominantAxisReversals();
 
-        if (previousLength > 0.0 &&
-            dot < g_config.reversalDotThreshold * length * previousLength) {
-            ++g_reversals;
-        }
-    }
-
-    g_prevVX = dx;
-    g_prevVY = dy;
-    g_havePreviousVector = TRUE;
-
-    if (g_reversals >= g_config.minReversals &&
+    if (reversals >= g_config.minReversals &&
         g_pathLength >= g_config.minPathPixels &&
         now - g_gestureStart <= g_config.gestureWindowMs) {
 
@@ -603,7 +716,7 @@ int WINAPI WinMain(
         MessageBox(
             NULL,
             TEXT("Could not register Ctrl + Alt + F12."),
-            TEXT("MouseHome startup error"),
+            TEXT("MouseHome v0.5.0 startup error"),
             MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -629,7 +742,7 @@ int WINAPI WinMain(
         MessageBox(
             NULL,
             errorText,
-            TEXT("MouseHome startup error"),
+            TEXT("MouseHome v0.5.0 startup error"),
             MB_OK | MB_ICONERROR);
 
         UnregisterHotKey(NULL, HOTKEY_ID);

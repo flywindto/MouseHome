@@ -1,68 +1,73 @@
 # MouseHome
 
-**A tiny, native Windows utility that brings your mouse cursor home.**
+**一款轻量、原生的 Windows 鼠标自动归位工具。**
 
-Wiggle the mouse rapidly. MouseHome recognizes the gesture, moves the cursor to the center of the current monitor, briefly holds it there, then gives movement control back.
+快速、自然地来回晃动鼠标，MouseHome 就会识别这段动作，将光标移动到当前显示器的中心位置，短暂稳定光标后，再把控制权交还给用户。
 
-No window. No tray icon. No keyboard shortcut needed to trigger it.
+无需窗口、无需托盘图标，也不需要按快捷键触发。
 
-## Download
+## 下载
 
-**Latest build: MouseHome v0.4 — Windows x64**
+**当前版本：MouseHome v0.5.0（Windows x64）**
 
-[Download the latest Windows build from GitHub Actions](https://github.com/flywindto/MouseHome/actions/workflows/build.yml)
+[点击这里下载最新 Windows 版本](https://github.com/flywindto/MouseHome/actions/workflows/build.yml)
 
-On the run page, find **Artifacts** and download **MouseHome-Windows-x64**. Extract the ZIP and keep \`MouseHome.exe\` and \`MouseHome.ini\` together.
+打开最新一次成功的构建记录，在页面底部的 **Artifacts（构建产物）** 区域下载 **MouseHome-Windows-x64**。解压后，将 `MouseHome.exe` 和 `MouseHome.ini` 放在同一个文件夹中。
 
-> Actions artifacts are temporary build downloads and may expire. A permanent versioned Release will be added when one is published.
+> GitHub Actions 的构建产物是临时下载文件，可能会过期。项目暂未发布永久版本的 Release。
 
-## How it works
+## 工作原理
 
-1. Rapidly move the mouse back and forth.
-2. MouseHome detects the configured gesture.
-3. It takes control of pointer movement and centers the cursor on the monitor you're using.
-4. It holds the pointer briefly, then restores normal movement.
+1. 用户在短时间内自然地来回晃动鼠标。
+2. MouseHome 同时记录鼠标的 X、Y 坐标变化，分析这段二维运动轨迹。
+3. 程序通过主成分分析（PCA）估算这段动作的主要摆动方向。方向可以是水平、垂直或斜向，不要求用户沿直线运动。
+4. 程序沿主要摆动方向识别连续往返，并过滤幅度太小的抖动。
+5. 达到设定的转折次数、路径长度和时间条件后，光标自动回到当前显示器中心。
 
-Mouse clicks and the scroll wheel remain usable during the brief movement lock.
+因此，鼠标可以走椭圆、弧线、波浪线或不规则轨迹，不必刻意画出规整的直线折返。
 
-**Emergency exit:** \`Ctrl + Alt + F12\`
+光标短暂锁定期间，鼠标点击和滚轮仍然可以正常使用。
 
-## Configure it
+**紧急退出快捷键：** `Ctrl + Alt + F12`
 
-MouseHome reads \`MouseHome.ini\` from the same folder as \`MouseHome.exe\`.
+## 配置说明
 
-- The default INI file is included in the download. If it is missing, MouseHome creates one on startup.
-- Open it with Notepad, edit the values, save, and restart MouseHome.
-- Changing settings does **not** require recompiling the program.
-- Missing, invalid, or out-of-range values fall back to their built-in defaults.
+MouseHome 从 `MouseHome.exe` 所在文件夹读取 `MouseHome.ini`。
 
-| Setting | Default | Allowed range | Meaning |
+- 下载包中包含默认配置文件；如果文件不存在，程序会在首次启动时自动创建。
+- 可以使用记事本打开配置文件，修改参数并保存，然后重新启动 MouseHome。
+- 修改参数不需要重新编译程序。
+- 缺失、无效或超出允许范围的数值会自动回退到程序内置默认值。
+
+| 参数 | 默认值 | 允许范围 | 说明 |
 | --- | ---: | ---: | --- |
-| \`GestureWindowMs\` | 1000 | 100–10000 | Gesture recognition window (ms) |
-| \`MinReversals\` | 4 | 1–20 | Required direction reversals |
-| \`MinPathPixels\` | 120 | 20–5000 | Minimum accumulated movement (px) |
-| \`MinVectorPixels\` | 5 | 1–100 | Minimum individual movement segment (px) |
-| \`ReversalThreshold\` | -0.5 | -1.0–0.0 | How sharply movement must reverse |
-| \`LockDurationMs\` | 1000 | 100–10000 | Movement lock after centering (ms) |
+| `GestureWindowMs` | 1000 | 100–10000 | 手势识别时间窗口，单位：毫秒 |
+| `MinReversals` | 3 | 1–20 | 沿主要摆动方向需要识别到的有效转折次数 |
+| `MinPathPixels` | 120 | 20–5000 | 手势期间累计移动路径的最小长度，单位：像素 |
+| `MinVectorPixels` | 5 | 1–100 | 两次采样之间至少移动的距离，单位：像素 |
+| `MinSwingPixels` | 18 | 5–300 | 沿主要摆动方向确认一次转折所需的最小回摆距离，单位：像素 |
+| `LockDurationMs` | 1000 | 100–10000 | 光标归位后暂时锁定移动的时长，单位：毫秒 |
 
-The distributed defaults preserve the behavior tested in v0.3.
+**减少误触发的关键参数：** `MinSwingPixels` 越大，越不容易把小幅抖动识别成有效往返；但设置得过大，也会漏掉幅度较小的自然动作。
 
-## Build from source
+## 从源码构建
 
-MouseHome is written in C and uses the Windows API. It has no third-party runtime dependencies.
+MouseHome 使用 C 语言和 Windows API 编写，没有第三方运行时依赖。
 
-The GitHub Actions workflow builds the Windows x64 executable automatically when changes are pushed to \`main\`. You do not need Visual Studio to use the prebuilt download.
+项目通过 GitHub Actions 自动编译 Windows x64 版本。向 `main` 分支推送代码后，构建工作流会自动运行。普通用户无需安装 Visual Studio，直接下载构建产物即可使用。
 
-## Safety and compatibility notes
+## 安全与兼容性说明
 
-- The executable is not code-signed. Windows SmartScreen may show a warning.
-- MouseHome installs a low-level mouse hook and intercepts pointer movement only during takeover and the short lock period.
-- The emergency exit hotkey is available while the program is running.
+- 程序尚未进行代码签名，Windows SmartScreen 可能显示安全提示。
+- MouseHome 使用 Windows 底层鼠标钩子，仅在归位和短暂锁定期间拦截鼠标移动。
+- 程序运行期间可以随时使用紧急退出快捷键。
 
-## Project status
+## 项目状态
 
-MouseHome is a small personal utility shared publicly. The current development version is **v0.4**.
+MouseHome 是一个轻量的个人工具，目前以公开源码和 Windows x64 构建产物的形式分享。
 
-## License
+**当前开发版本：v0.5.0**
 
-No license has been applied yet. The repository is publicly viewable, but that alone does not grant permission to redistribute or publish modified copies. A license can be added if the author chooses one.
+## 许可协议
+
+目前项目尚未添加开源许可协议。仓库公开可见，并不自动代表他人可以自由复制、分发或发布修改版本。作者可在之后选择并添加合适的许可协议。
