@@ -21,21 +21,29 @@ typedef struct {
     DWORD gestureWindowMs;
     DWORD lockDurationMs;
     double minVectorPixels;
-    double minPathPixels;
-    double minSwingPixels;
-    int minReversals;
+    double minTotalPathPixels;
+    double minAxisSwingPixels;
+    int minCycles;
 } MOUSEHOME_CONFIG;
+
+typedef struct {
+    BOOL initialized;
+    int direction;
+    double previous;
+    double minimum;
+    double maximum;
+    double extreme;
+    unsigned int reversals;
+} AXIS_TRACKER;
 
 static MOUSEHOME_CONFIG g_config = {
     1000,   /* GestureWindowMs */
     1000,   /* LockDurationMs */
     5.0,    /* MinVectorPixels */
-    120.0,  /* MinPathPixels */
-    18.0,   /* MinSwingPixels */
-    3       /* MinReversals */
+    160.0,  /* MinTotalPathPixels */
+    30.0,   /* MinAxisSwingPixels */
+    2       /* MinCycles */
 };
-
-#define MAX_GESTURE_POINTS 256
 
 typedef enum {
     STATE_LISTENING = 0,
@@ -53,8 +61,8 @@ static UINT_PTR g_timerId = 0;
 /* Gesture sampling data. */
 static BOOL g_haveAnchor = FALSE;
 static POINT g_anchor = {0, 0};
-static POINT g_gesturePoints[MAX_GESTURE_POINTS];
-static int g_gesturePointCount = 0;
+static AXIS_TRACKER g_xAxis = {0};
+static AXIS_TRACKER g_yAxis = {0};
 static double g_pathLength = 0.0;
 static ULONGLONG g_gestureStart = 0;
 
@@ -105,7 +113,7 @@ static void CreateDefaultConfigFile(const wchar_t *path)
 {
     static const char defaultConfig[] =
         "\xEF\xBB\xBF"
-        "; MouseHome v0.5.0 配置文件\n"
+        "; MouseHome v0.5.1 配置文件\n"
         "; 修改参数后保存文件，并重新启动 MouseHome。\n"
         "; 超出允许范围的数值将自动使用程序默认值。\n"
         "\n"
@@ -113,17 +121,17 @@ static void CreateDefaultConfigFile(const wchar_t *path)
         "; 手势识别时间窗口，单位：毫秒（100-10000）。\n"
         "GestureWindowMs=1000\n"
         "\n"
-        "; 沿主要摆动方向检测到的有效转折次数（1-20）。\n"
-        "MinReversals=3\n"
+        "; X 轴或 Y 轴至少需要完成的完整往返次数（1-10）。\n"
+        "MinCycles=2\n"
         "\n"
         "; 手势期间累计移动路径的最小长度，单位：像素（20-5000）。\n"
-        "MinPathPixels=120\n"
+        "MinTotalPathPixels=160\n"
         "\n"
-        "; 两次采样之间至少移动的距离，单位：像素（1-100）。\n"
+        "; 两次有效采样之间至少移动的距离，单位：像素（1-100）。\n"
         "MinVectorPixels=5\n"
         "\n"
-        "; 沿主要摆动方向确认一次转折所需的最小回摆距离，单位：像素（5-300）。\n"
-        "MinSwingPixels=18\n"
+        "; 单个坐标轴上一次有效回摆的最小距离，单位：像素（10-300）。\n"
+        "MinAxisSwingPixels=30\n"
         "\n"
         "[Behavior]\n"
         "; 鼠标归位成功后暂时锁定移动的时长，单位：毫秒（100-10000）。\n"
@@ -252,21 +260,21 @@ static void LoadConfig(void)
         configPath, L"Gesture", L"GestureWindowMs",
         L"1000", 1000, 100, 10000);
 
-    g_config.minReversals = (int)ReadLongSetting(
-        configPath, L"Gesture", L"MinReversals",
-        L"3", 3, 1, 20);
+    g_config.minCycles = (int)ReadLongSetting(
+        configPath, L"Gesture", L"MinCycles",
+        L"2", 2, 1, 10);
 
-    g_config.minPathPixels = ReadDoubleSetting(
-        configPath, L"Gesture", L"MinPathPixels",
-        L"120", 120.0, 20.0, 5000.0);
+    g_config.minTotalPathPixels = ReadDoubleSetting(
+        configPath, L"Gesture", L"MinTotalPathPixels",
+        L"160", 160.0, 20.0, 5000.0);
 
     g_config.minVectorPixels = ReadDoubleSetting(
         configPath, L"Gesture", L"MinVectorPixels",
         L"5", 5.0, 1.0, 100.0);
 
-    g_config.minSwingPixels = ReadDoubleSetting(
-        configPath, L"Gesture", L"MinSwingPixels",
-        L"18", 18.0, 5.0, 300.0);
+    g_config.minAxisSwingPixels = ReadDoubleSetting(
+        configPath, L"Gesture", L"MinAxisSwingPixels",
+        L"30", 30.0, 10.0, 300.0);
 
     g_config.lockDurationMs = (DWORD)ReadLongSetting(
         configPath, L"Behavior", L"LockDurationMs",
@@ -305,10 +313,17 @@ static void EnablePerMonitorDpiAwareness(void)
    Gesture state helpers
    ========================================= */
 
+static void ResetAxisTracker(AXIS_TRACKER *tracker)
+{
+    ZeroMemory(tracker, sizeof(*tracker));
+}
+
+
 static void ResetGesture(void)
 {
     g_haveAnchor = FALSE;
-    g_gesturePointCount = 0;
+    ResetAxisTracker(&g_xAxis);
+    ResetAxisTracker(&g_yAxis);
     g_pathLength = 0.0;
     g_gestureStart = 0;
 }
@@ -444,128 +459,70 @@ static BOOL BeginTakeover(void)
    All thresholds are loaded from MouseHome.ini.
    ========================================= */
 
-static void AddGesturePoint(int x, int y)
-{
-    /*
-       Keep a bounded history. When full, discard the oldest point so a
-       high-polling-rate mouse cannot grow the hook's working set forever.
-    */
-    if (g_gesturePointCount >= MAX_GESTURE_POINTS) {
-        memmove(
-            &g_gesturePoints[0],
-            &g_gesturePoints[1],
-            (MAX_GESTURE_POINTS - 1) * sizeof(g_gesturePoints[0]));
-        g_gesturePointCount = MAX_GESTURE_POINTS - 1;
-    }
-
-    g_gesturePoints[g_gesturePointCount].x = x;
-    g_gesturePoints[g_gesturePointCount].y = y;
-    ++g_gesturePointCount;
-}
-
-
 /*
-   Estimate the dominant movement axis with 2D principal-component analysis
-   (PCA), then count meaningful back-and-forth swings along that axis.
+   Track one coordinate axis with a hysteresis threshold.
 
-   The axis is derived from the complete recent gesture, so it may be
-   horizontal, vertical, diagonal, or slightly tilted. Curved and irregular
-   paths are accepted; the pointer does not have to reverse direction sharply.
+   The first direction is established only after the coordinate has covered
+   MinAxisSwingPixels. Thereafter, a reversal is counted only after movement
+   away from the current extreme reaches the same threshold.
+
+   Two reversals make one complete out-and-back cycle. The X and Y trackers
+   are independent, so either axis may satisfy the gesture on its own.
 */
-static int CountDominantAxisReversals(void)
+static int UpdateAxisCycles(AXIS_TRACKER *tracker, double coordinate)
 {
-    int i;
-    double meanX = 0.0;
-    double meanY = 0.0;
-    double covarianceXX = 0.0;
-    double covarianceYY = 0.0;
-    double covarianceXY = 0.0;
-    double axisAngle;
-    double axisX;
-    double axisY;
-    double extreme;
-    double projection;
-    int direction = 0;
-    int reversals = 0;
+    double delta;
 
-    if (g_gesturePointCount < 5)
+    if (!tracker->initialized) {
+        tracker->initialized = TRUE;
+        tracker->previous = coordinate;
+        tracker->minimum = coordinate;
+        tracker->maximum = coordinate;
+        tracker->extreme = coordinate;
+        tracker->direction = 0;
+        tracker->reversals = 0;
         return 0;
-
-    for (i = 0; i < g_gesturePointCount; ++i) {
-        meanX += (double)g_gesturePoints[i].x;
-        meanY += (double)g_gesturePoints[i].y;
     }
 
-    meanX /= (double)g_gesturePointCount;
-    meanY /= (double)g_gesturePointCount;
+    delta = coordinate - tracker->previous;
 
-    for (i = 0; i < g_gesturePointCount; ++i) {
-        double dx = (double)g_gesturePoints[i].x - meanX;
-        double dy = (double)g_gesturePoints[i].y - meanY;
+    if (tracker->direction == 0) {
+        if (coordinate < tracker->minimum)
+            tracker->minimum = coordinate;
+        if (coordinate > tracker->maximum)
+            tracker->maximum = coordinate;
 
-        covarianceXX += dx * dx;
-        covarianceYY += dy * dy;
-        covarianceXY += dx * dy;
-    }
-
-    if (covarianceXX + covarianceYY <= 0.0)
-        return 0;
-
-    /*
-       The dominant eigenvector of a 2x2 covariance matrix is described by
-       this angle. The resulting unit vector is the gesture's main swing axis.
-    */
-    axisAngle = 0.5 * atan2(
-        2.0 * covarianceXY,
-        covarianceXX - covarianceYY);
-
-    axisX = cos(axisAngle);
-    axisY = sin(axisAngle);
-
-    projection =
-        ((double)g_gesturePoints[0].x - meanX) * axisX +
-        ((double)g_gesturePoints[0].y - meanY) * axisY;
-    extreme = projection;
-
-    /*
-       Hysteresis peak/valley detection:
-       a reversal is counted only after the pointer has moved at least
-       MinSwingPixels away from the previous extreme. Small hand tremors
-       and sensor noise therefore do not count as deliberate swings.
-    */
-    for (i = 1; i < g_gesturePointCount; ++i) {
-        projection =
-            ((double)g_gesturePoints[i].x - meanX) * axisX +
-            ((double)g_gesturePoints[i].y - meanY) * axisY;
-
-        if (direction == 0) {
-            if (projection - extreme >= g_config.minSwingPixels) {
-                direction = 1;
-                extreme = projection;
-            } else if (extreme - projection >= g_config.minSwingPixels) {
-                direction = -1;
-                extreme = projection;
-            }
-        } else if (direction > 0) {
-            if (projection > extreme) {
-                extreme = projection;
-            } else if (extreme - projection >= g_config.minSwingPixels) {
-                ++reversals;
-                direction = -1;
-                extreme = projection;
-            }
-        } else {
-            if (projection < extreme) {
-                extreme = projection;
-            } else if (projection - extreme >= g_config.minSwingPixels) {
-                ++reversals;
-                direction = 1;
-                extreme = projection;
-            }
+        /* Wait for a meaningful coordinate range before choosing a direction. */
+        if (tracker->maximum - tracker->minimum >=
+                g_config.minAxisSwingPixels &&
+            delta != 0.0) {
+            tracker->direction = (delta > 0.0) ? 1 : -1;
+            tracker->extreme = coordinate;
+        }
+    } else if (tracker->direction > 0) {
+        if (coordinate > tracker->extreme) {
+            tracker->extreme = coordinate;
+        } else if (tracker->extreme - coordinate >=
+                   g_config.minAxisSwingPixels) {
+            ++tracker->reversals;
+            tracker->direction = -1;
+            tracker->extreme = coordinate;
+        }
+    } else {
+        if (coordinate < tracker->extreme) {
+            tracker->extreme = coordinate;
+        } else if (coordinate - tracker->extreme >=
+                   g_config.minAxisSwingPixels) {
+            ++tracker->reversals;
+            tracker->direction = 1;
+            tracker->extreme = coordinate;
         }
     }
 
-    return reversals;
+    tracker->previous = coordinate;
+
+    /* A full cycle consists of two confirmed direction reversals. */
+    return (int)(tracker->reversals / 2U);
 }
 
 
@@ -575,7 +532,8 @@ static BOOL ProcessPhysicalMove(int x, int y)
     double dx;
     double dy;
     double length;
-    int reversals;
+    int xCycles;
+    int yCycles;
 
     /* First event establishes the origin and starts the time window. */
     if (!g_haveAnchor) {
@@ -583,7 +541,8 @@ static BOOL ProcessPhysicalMove(int x, int y)
         g_anchor.y = y;
         g_haveAnchor = TRUE;
         g_gestureStart = now;
-        AddGesturePoint(x, y);
+        UpdateAxisCycles(&g_xAxis, (double)x);
+        UpdateAxisCycles(&g_yAxis, (double)y);
         return FALSE;
     }
 
@@ -594,7 +553,8 @@ static BOOL ProcessPhysicalMove(int x, int y)
         g_anchor.y = y;
         g_haveAnchor = TRUE;
         g_gestureStart = now;
-        AddGesturePoint(x, y);
+        UpdateAxisCycles(&g_xAxis, (double)x);
+        UpdateAxisCycles(&g_yAxis, (double)y);
         return FALSE;
     }
 
@@ -609,12 +569,14 @@ static BOOL ProcessPhysicalMove(int x, int y)
     g_anchor.x = x;
     g_anchor.y = y;
     g_pathLength += length;
-    AddGesturePoint(x, y);
 
-    reversals = CountDominantAxisReversals();
+    /* Update both axes independently; either one may recognize the gesture. */
+    xCycles = UpdateAxisCycles(&g_xAxis, (double)x);
+    yCycles = UpdateAxisCycles(&g_yAxis, (double)y);
 
-    if (reversals >= g_config.minReversals &&
-        g_pathLength >= g_config.minPathPixels &&
+    if ((xCycles >= g_config.minCycles ||
+         yCycles >= g_config.minCycles) &&
+        g_pathLength >= g_config.minTotalPathPixels &&
         now - g_gestureStart <= g_config.gestureWindowMs) {
 
         /* Return TRUE only if the takeover message was posted successfully. */
@@ -716,7 +678,7 @@ int WINAPI WinMain(
         MessageBox(
             NULL,
             TEXT("Could not register Ctrl + Alt + F12."),
-            TEXT("MouseHome v0.5.0 startup error"),
+            TEXT("MouseHome v0.5.1 startup error"),
             MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -742,7 +704,7 @@ int WINAPI WinMain(
         MessageBox(
             NULL,
             errorText,
-            TEXT("MouseHome v0.5.0 startup error"),
+            TEXT("MouseHome v0.5.1 startup error"),
             MB_OK | MB_ICONERROR);
 
         UnregisterHotKey(NULL, HOTKEY_ID);
