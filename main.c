@@ -296,7 +296,6 @@ static LRESULT CALLBACK LowLevelMouseProc(
     if (code == HC_ACTION) {
         const MSLLHOOKSTRUCT *eventInfo =
             (const MSLLHOOKSTRUCT *)lParam;
-        ULONGLONG now = GetTickCount64();
         BOOL injected =
             (eventInfo->flags & LLMHF_INJECTED) != 0;
         BOOL ourInjectedMove =
