@@ -1,6 +1,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <math.h>
+#include <stdlib.h>
+#include <wchar.h>
+#include <wctype.h>
+#include <errno.h>
+#include <string.h>
 
 /* =========================================
    MouseHome settings
@@ -9,16 +14,26 @@
 #define WM_MOUSEHOME_CENTER (WM_APP + 1)
 #define HOTKEY_ID 1
 
-#define GESTURE_WINDOW_MS       1000
-#define LOCK_DURATION_MS        1000
-
-#define MIN_VECTOR_PIXELS       5.0
-#define MIN_PATH_PIXELS         120.0
-#define MIN_REVERSALS           4
-#define REVERSAL_DOT_THRESHOLD  -0.5
-
 /* A private marker: only MouseHome's own SendInput event bypasses the hook. */
 #define MOUSEHOME_INPUT_TAG ((ULONG_PTR)0x4D486F4DUL)
+
+typedef struct {
+    DWORD gestureWindowMs;
+    DWORD lockDurationMs;
+    double minVectorPixels;
+    double minPathPixels;
+    int minReversals;
+    double reversalDotThreshold;
+} MOUSEHOME_CONFIG;
+
+static MOUSEHOME_CONFIG g_config = {
+    1000,   /* GestureWindowMs */
+    1000,   /* LockDurationMs */
+    5.0,    /* MinVectorPixels */
+    120.0,  /* MinPathPixels */
+    4,      /* MinReversals */
+    -0.5    /* ReversalThreshold */
+};
 
 typedef enum {
     STATE_LISTENING = 0,
@@ -42,6 +57,221 @@ static double g_prevVY = 0.0;
 static double g_pathLength = 0.0;
 static int g_reversals = 0;
 static ULONGLONG g_gestureStart = 0;
+
+
+/* =========================================
+   Configuration file
+   MouseHome.ini lives beside the executable.
+   Values are read once at startup.
+   ========================================= */
+
+static BOOL BuildConfigPath(wchar_t *path, size_t pathCount)
+{
+    wchar_t exePath[MAX_PATH];
+    const wchar_t fileName[] = L"MouseHome.ini";
+    DWORD length;
+    wchar_t *lastSlash;
+    size_t directoryLength;
+
+    length = GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    if (length == 0 || length >= MAX_PATH)
+        return FALSE;
+
+    lastSlash = wcsrchr(exePath, L'\\');
+
+    if (lastSlash == NULL) {
+        if ((sizeof(fileName) / sizeof(fileName[0])) > pathCount)
+            return FALSE;
+
+        memcpy(path, fileName, sizeof(fileName));
+        return TRUE;
+    }
+
+    directoryLength = (size_t)(lastSlash - exePath) + 1;
+
+    if (directoryLength +
+        (sizeof(fileName) / sizeof(fileName[0])) > pathCount) {
+        return FALSE;
+    }
+
+    memcpy(path, exePath, directoryLength * sizeof(wchar_t));
+    memcpy(path + directoryLength, fileName, sizeof(fileName));
+
+    return TRUE;
+}
+
+
+static void CreateDefaultConfigFile(const wchar_t *path)
+{
+    static const char defaultConfig[] =
+        "; MouseHome configuration\n"
+        "; Edit these values, save the file, then restart MouseHome.\n"
+        "; Values outside the documented ranges fall back to built-in defaults.\n"
+        "\n"
+        "[Gesture]\n"
+        "; Gesture recognition window in milliseconds (100-10000).\n"
+        "GestureWindowMs=1000\n"
+        "\n"
+        "; Required clear direction reversals (1-20).\n"
+        "MinReversals=4\n"
+        "\n"
+        "; Minimum accumulated pointer path in pixels (20-5000).\n"
+        "MinPathPixels=120\n"
+        "\n"
+        "; Minimum length of an individual movement vector in pixels (1-100).\n"
+        "MinVectorPixels=5\n"
+        "\n"
+        "; Direction reversal dot-product threshold (-1.0 to 0.0).\n"
+        "; More negative values require a sharper reversal.\n"
+        "ReversalThreshold=-0.5\n"
+        "\n"
+        "[Behavior]\n"
+        "; Mouse movement lock after successful centering, in milliseconds (100-10000).\n"
+        "LockDurationMs=1000\n";
+
+    HANDLE file;
+    DWORD bytesToWrite;
+    DWORD bytesWritten = 0;
+    BOOL writeSucceeded;
+
+    file = CreateFileW(
+        path,
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        NULL,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL);
+
+    /* CREATE_NEW leaves an existing user-edited configuration untouched. */
+    if (file == INVALID_HANDLE_VALUE)
+        return;
+
+    bytesToWrite = (DWORD)(sizeof(defaultConfig) - 1);
+    writeSucceeded = WriteFile(
+        file,
+        defaultConfig,
+        bytesToWrite,
+        &bytesWritten,
+        NULL);
+
+    CloseHandle(file);
+
+    if (!writeSucceeded || bytesWritten != bytesToWrite)
+        DeleteFileW(path);
+}
+
+
+static long ReadLongSetting(
+    const wchar_t *path,
+    const wchar_t *section,
+    const wchar_t *key,
+    const wchar_t *defaultText,
+    long defaultValue,
+    long minimum,
+    long maximum)
+{
+    wchar_t value[64];
+    wchar_t *end;
+    long parsed;
+
+    GetPrivateProfileStringW(
+        section,
+        key,
+        defaultText,
+        value,
+        (DWORD)(sizeof(value) / sizeof(value[0])),
+        path);
+
+    errno = 0;
+    parsed = wcstol(value, &end, 10);
+
+    if (value == end || errno == ERANGE)
+        return defaultValue;
+
+    while (*end != L'\0' && iswspace((wint_t)*end))
+        ++end;
+
+    if (*end != L'\0' || parsed < minimum || parsed > maximum)
+        return defaultValue;
+
+    return parsed;
+}
+
+
+static double ReadDoubleSetting(
+    const wchar_t *path,
+    const wchar_t *section,
+    const wchar_t *key,
+    const wchar_t *defaultText,
+    double defaultValue,
+    double minimum,
+    double maximum)
+{
+    wchar_t value[64];
+    wchar_t *end;
+    double parsed;
+
+    GetPrivateProfileStringW(
+        section,
+        key,
+        defaultText,
+        value,
+        (DWORD)(sizeof(value) / sizeof(value[0])),
+        path);
+
+    errno = 0;
+    parsed = wcstod(value, &end);
+
+    if (value == end || errno == ERANGE || parsed != parsed)
+        return defaultValue;
+
+    while (*end != L'\0' && iswspace((wint_t)*end))
+        ++end;
+
+    if (*end != L'\0' || parsed < minimum || parsed > maximum)
+        return defaultValue;
+
+    return parsed;
+}
+
+
+static void LoadConfig(void)
+{
+    wchar_t configPath[MAX_PATH];
+
+    if (!BuildConfigPath(configPath, MAX_PATH)) {
+        /* Rare fallback: use the current working directory. */
+        lstrcpynW(configPath, L"MouseHome.ini", MAX_PATH);
+    }
+
+    /* Create a starter file only when one does not already exist. */
+    CreateDefaultConfigFile(configPath);
+
+    g_config.gestureWindowMs = (DWORD)ReadLongSetting(
+        configPath, L"Gesture", L"GestureWindowMs",
+        L"1000", 1000, 100, 10000);
+
+    g_config.minReversals = (int)ReadLongSetting(
+        configPath, L"Gesture", L"MinReversals",
+        L"4", 4, 1, 20);
+
+    g_config.minPathPixels = ReadDoubleSetting(
+        configPath, L"Gesture", L"MinPathPixels",
+        L"120", 120.0, 20.0, 5000.0);
+
+    g_config.minVectorPixels = ReadDoubleSetting(
+        configPath, L"Gesture", L"MinVectorPixels",
+        L"5", 5.0, 1.0, 100.0);
+
+    g_config.reversalDotThreshold = ReadDoubleSetting(
+        configPath, L"Gesture", L"ReversalThreshold",
+        L"-0.5", -0.5, -1.0, 0.0);
+
+    g_config.lockDurationMs = (DWORD)ReadLongSetting(
+        configPath, L"Behavior", L"LockDurationMs",
+        L"1000", 1000, 100, 10000);
+}
 
 
 /* =========================================
@@ -85,6 +315,7 @@ static void ResetGesture(void)
     g_reversals = 0;
     g_gestureStart = 0;
 }
+
 
 static void ReleaseLockIfExpired(void)
 {
@@ -213,8 +444,7 @@ static BOOL BeginTakeover(void)
 
 /* =========================================
    Gesture recognition.
-   Four clear direction reversals, within one second,
-   with at least 120 pixels of accumulated movement.
+   All thresholds are loaded from MouseHome.ini.
    ========================================= */
 
 static BOOL ProcessPhysicalMove(int x, int y)
@@ -234,7 +464,7 @@ static BOOL ProcessPhysicalMove(int x, int y)
     }
 
     /* Expired gesture: discard all old measurements and restart here. */
-    if (now - g_gestureStart > GESTURE_WINDOW_MS) {
+    if (now - g_gestureStart > g_config.gestureWindowMs) {
         ResetGesture();
         g_anchor.x = x;
         g_anchor.y = y;
@@ -248,7 +478,7 @@ static BOOL ProcessPhysicalMove(int x, int y)
     length = sqrt(dx * dx + dy * dy);
 
     /* Ignore tiny motion; keep the old anchor so tiny moves accumulate. */
-    if (length < MIN_VECTOR_PIXELS)
+    if (length < g_config.minVectorPixels)
         return FALSE;
 
     g_anchor.x = x;
@@ -261,7 +491,7 @@ static BOOL ProcessPhysicalMove(int x, int y)
             sqrt(g_prevVX * g_prevVX + g_prevVY * g_prevVY);
 
         if (previousLength > 0.0 &&
-            dot < REVERSAL_DOT_THRESHOLD * length * previousLength) {
+            dot < g_config.reversalDotThreshold * length * previousLength) {
             ++g_reversals;
         }
     }
@@ -270,9 +500,9 @@ static BOOL ProcessPhysicalMove(int x, int y)
     g_prevVY = dy;
     g_havePreviousVector = TRUE;
 
-    if (g_reversals >= MIN_REVERSALS &&
-        g_pathLength >= MIN_PATH_PIXELS &&
-        now - g_gestureStart <= GESTURE_WINDOW_MS) {
+    if (g_reversals >= g_config.minReversals &&
+        g_pathLength >= g_config.minPathPixels &&
+        now - g_gestureStart <= g_config.gestureWindowMs) {
 
         /* Return TRUE only if the takeover message was posted successfully. */
         return BeginTakeover();
@@ -358,6 +588,7 @@ int WINAPI WinMain(
     (void)commandLine;
     (void)showCommand;
 
+    LoadConfig();
     EnablePerMonitorDpiAwareness();
 
     g_threadId = GetCurrentThreadId();
@@ -420,8 +651,9 @@ int WINAPI WinMain(
 
             if (MoveCursorToMonitorCenter()) {
 
-                /* Start the one-second period only after SendInput succeeds. */
-                g_unlockAt = GetTickCount64() + LOCK_DURATION_MS;
+                /* Start the lock period only after SendInput succeeds. */
+                g_unlockAt =
+                    GetTickCount64() + (ULONGLONG)g_config.lockDurationMs;
                 g_state = STATE_LOCKED;
 
                 /*
@@ -433,7 +665,7 @@ int WINAPI WinMain(
                 g_timerId = SetTimer(
                     NULL,
                     0,
-                    LOCK_DURATION_MS,
+                    g_config.lockDurationMs,
                     NULL);
 
             } else {
