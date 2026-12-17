@@ -1,54 +1,68 @@
 # MouseHome
 
-A tiny native Windows utility. Rapidly wiggle the mouse to move the cursor to the center of the monitor currently containing it.
+**A tiny, native Windows utility that brings your mouse cursor home.**
 
-## Behavior
+Wiggle the mouse rapidly. MouseHome recognizes the gesture, moves the cursor to the center of the current monitor, briefly holds it there, then gives movement control back.
 
-- Detects a configurable number of clear direction reversals within a configurable time window.
-- Requires a configurable minimum accumulated pointer path.
-- Moves the pointer to the geometric center of the current monitor.
-- Blocks pointer movement immediately when the gesture is recognized.
-- Keeps physical mouse movement blocked for a configurable period after the centering command succeeds.
-- Mouse clicks and wheel input remain available during takeover and lock.
-- Only MouseHome's own tagged SendInput centering event bypasses the hook.
-- Emergency exit: **Ctrl + Alt + F12**.
-- No window or tray icon.
+No window. No tray icon. No keyboard shortcut needed to trigger it.
 
-## Configuration
+## Download
 
-MouseHome reads \`MouseHome.ini\` from the same directory as \`MouseHome.exe\` when it starts.
+**Latest build: MouseHome v0.4 — Windows x64**
 
-- On the first launch, the program creates \`MouseHome.ini\` with the default settings.
-- Edit the INI file with Notepad, save it, and restart MouseHome for changes to take effect.
-- You do not need to rebuild or recompile the program when changing settings.
-- If a value is missing, malformed, or outside its allowed range, MouseHome uses that setting's built-in default.
-- Deleting the INI file is safe; the default file will be generated again on the next launch.
+[Download the latest Windows build from GitHub Actions](https://github.com/flywindto/MouseHome/actions/runs/49948315072)
 
-### Available settings
+On the run page, find **Artifacts** and download **MouseHome-Windows-x64**. Extract the ZIP and keep \`MouseHome.exe\` and \`MouseHome.ini\` together.
 
-| Section / key | Default | Allowed range | Description |
+> Actions artifacts are temporary build downloads and may expire. A permanent versioned Release will be added when one is published.
+
+## How it works
+
+1. Rapidly move the mouse back and forth.
+2. MouseHome detects the configured gesture.
+3. It takes control of pointer movement and centers the cursor on the monitor you're using.
+4. It holds the pointer briefly, then restores normal movement.
+
+Mouse clicks and the scroll wheel remain usable during the brief movement lock.
+
+**Emergency exit:** \`Ctrl + Alt + F12\`
+
+## Configure it
+
+MouseHome reads \`MouseHome.ini\` from the same folder as \`MouseHome.exe\`.
+
+- The default INI file is included in the download. If it is missing, MouseHome creates one on startup.
+- Open it with Notepad, edit the values, save, and restart MouseHome.
+- Changing settings does **not** require recompiling the program.
+- Missing, invalid, or out-of-range values fall back to their built-in defaults.
+
+| Setting | Default | Allowed range | Meaning |
 | --- | ---: | ---: | --- |
-| \`[Gesture] GestureWindowMs\` | 1000 | 100-10000 | Gesture recognition window, milliseconds |
-| \`[Gesture] MinReversals\` | 4 | 1-20 | Required direction reversals |
-| \`[Gesture] MinPathPixels\` | 120 | 20-5000 | Minimum accumulated pointer path, pixels |
-| \`[Gesture] MinVectorPixels\` | 5 | 1-100 | Minimum individual movement vector, pixels |
-| \`[Gesture] ReversalThreshold\` | -0.5 | -1.0-0.0 | Direction-change strictness; more negative means a sharper reversal is required |
-| \`[Behavior] LockDurationMs\` | 1000 | 100-10000 | Movement lock after centering, milliseconds |
+| \`GestureWindowMs\` | 1000 | 100–10000 | Gesture recognition window (ms) |
+| \`MinReversals\` | 4 | 1–20 | Required direction reversals |
+| \`MinPathPixels\` | 120 | 20–5000 | Minimum accumulated movement (px) |
+| \`MinVectorPixels\` | 5 | 1–100 | Minimum individual movement segment (px) |
+| \`ReversalThreshold\` | -0.5 | -1.0–0.0 | How sharply movement must reverse |
+| \`LockDurationMs\` | 1000 | 100–10000 | Movement lock after centering (ms) |
 
-The defaults preserve the tested v0.3 behavior.
+The distributed defaults preserve the behavior tested in v0.3.
 
-## Build and download
+## Build from source
 
-GitHub Actions builds the Windows x64 executable automatically on pushes to the main branch.
+MouseHome is written in C and uses the Windows API. It has no third-party runtime dependencies.
 
-1. Open the repository's Actions tab.
-2. Open the latest Build MouseHome run.
-3. Wait for the build job to finish successfully.
-4. Download the MouseHome-Windows-x64 artifact.
-5. Extract the ZIP and run MouseHome.exe. The ZIP also contains the default MouseHome.ini file.
+The GitHub Actions workflow builds the Windows x64 executable automatically when changes are pushed to \`main\`. You do not need Visual Studio to use the prebuilt download.
 
-You do not need Visual Studio or a local compiler.
+## Safety and compatibility notes
 
-## Notes
+- The executable is not code-signed. Windows SmartScreen may show a warning.
+- MouseHome installs a low-level mouse hook and intercepts pointer movement only during takeover and the short lock period.
+- The emergency exit hotkey is available while the program is running.
 
-MouseHome is written in native C with Win32 APIs and has no third-party runtime dependencies. The executable is not code-signed, so Windows SmartScreen may display a warning. The source is available in this repository.
+## Project status
+
+MouseHome is a small personal utility shared publicly. The current development version is **v0.4**.
+
+## License
+
+No license has been applied yet. The repository is publicly viewable, but that alone does not grant permission to redistribute or publish modified copies. A license can be added if the author chooses one.
