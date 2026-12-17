@@ -14,6 +14,9 @@
 static HHOOK g_mouseHook = NULL;
 static DWORD g_threadId = 0;
 static ULONGLONG g_lockUntil = 0;
+static BOOL g_centerPending = FALSE;
+static int g_centerX = 0, g_centerY = 0;
+static ULONGLONG g_centerEventUntil = 0;
 static BOOL g_haveAnchor = FALSE;
 static POINT g_anchor = {0, 0};
 static BOOL g_havePreviousVector = FALSE;
@@ -32,14 +35,14 @@ static void ResetGesture(void)
     g_gestureStart = 0;
 }
 
-static void CenterCursorOnCurrentMonitor(void)
+static BOOL CenterCursorOnCurrentMonitor(void)
 {
     POINT cursor;
     HMONITOR monitor;
     MONITORINFO info;
 
     if (!GetCursorPos(&cursor))
-        return;
+        return FALSE;
 
     monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     ZeroMemory(&info, sizeof(info));
@@ -50,15 +53,26 @@ static void CenterCursorOnCurrentMonitor(void)
                 (info.rcMonitor.right - info.rcMonitor.left) / 2;
         int y = info.rcMonitor.top +
                 (info.rcMonitor.bottom - info.rcMonitor.top) / 2;
-        SetCursorPos(x, y);
+        if (!SetCursorPos(x, y))
+            return FALSE;
+
+        /* Let the matching cursor-position event through even if Windows
+           does not mark SetCursorPos as injected on this system. */
+        g_centerX = x;
+        g_centerY = y;
+        g_centerEventUntil = GetTickCount64() + 150;
+        return TRUE;
     }
+    return FALSE;
 }
 
 static void BeginLockAndCenter(void)
 {
-    g_lockUntil = GetTickCount64() + LOCK_DURATION_MS;
+    /* Do not start the lock until centering has actually succeeded. */
+    g_centerPending = TRUE;
     ResetGesture();
-    PostThreadMessage(g_threadId, WM_MOUSEHOME_CENTER, 0, 0);
+    if (!PostThreadMessage(g_threadId, WM_MOUSEHOME_CENTER, 0, 0))
+        g_centerPending = FALSE;
 }
 
 static void ProcessPhysicalMove(int x, int y)
@@ -129,7 +143,17 @@ static LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam
         if (injected)
             return CallNextHookEx(g_mouseHook, code, wParam, lParam);
 
-        /* Freeze only physical pointer movement for one second.
+        /* Ignore gesture recognition while the center request is queued. */
+        if (g_centerPending)
+            return CallNextHookEx(g_mouseHook, code, wParam, lParam);
+
+        /* Let the actual centering event pass, then freeze physical movement. */
+        if (wParam == WM_MOUSEMOVE &&
+            now <= g_centerEventUntil &&
+            eventInfo->pt.x == g_centerX && eventInfo->pt.y == g_centerY)
+            return CallNextHookEx(g_mouseHook, code, wParam, lParam);
+
+        /* Freeze physical pointer movement for one second after centering.
            Clicks and wheel input remain available. */
         if (now < g_lockUntil && wParam == WM_MOUSEMOVE)
             return 1;
@@ -169,8 +193,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previousInstance,
         if (message.message == WM_HOTKEY && message.wParam == HOTKEY_ID)
             break;
 
-        if (message.message == WM_MOUSEHOME_CENTER)
-            CenterCursorOnCurrentMonitor();
+        if (message.message == WM_MOUSEHOME_CENTER) {
+            if (CenterCursorOnCurrentMonitor())
+                g_lockUntil = GetTickCount64() + LOCK_DURATION_MS;
+            g_centerPending = FALSE;
+        }
     }
 
     UnhookWindowsHookEx(g_mouseHook);
