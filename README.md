@@ -8,7 +8,7 @@
 
 ## 下载
 
-**当前版本：MouseHome v0.5.1（Windows x64）**
+**当前版本：MouseHome v0.5.2（Windows x64）**
 
 [点击这里下载最新 Windows 版本](https://github.com/flywindto/MouseHome/actions/workflows/build.yml)
 
@@ -49,10 +49,13 @@ MouseHome 从 `MouseHome.exe` 所在文件夹读取 `MouseHome.ini`。
 | `MinVectorPixels` | 5 | 1–100 | 两次有效采样之间至少移动的距离，单位：像素 |
 | `MinAxisSwingPixels` | 30 | 10–300 | 单个坐标轴上一次有效回摆的最小距离，单位：像素 |
 | `LockDurationMs` | 1000 | 100–10000 | 光标归位后暂时锁定移动的时长，单位：毫秒 |
+| `CooldownMinutes` | 60 | 0–1440 | 每次成功归位后的识别冷却时间，单位：分钟；0 表示关闭 |
 
 **降低误触发：** 增大 `MinCycles`、`MinAxisSwingPixels` 或 `MinTotalPathPixels`，都能让触发条件更严格。建议先调整 `MinCycles`，一次增加一轮完整往返。
 
-**从 v0.5.0 升级：** 旧参数 `MinReversals`、`MinSwingPixels` 和 `MinPathPixels` 不再使用。新版本读取 `MinCycles`、`MinAxisSwingPixels` 和 `MinTotalPathPixels`；旧配置文件如果没有这些新参数，会采用新版本内置默认值。建议使用随 v0.5.1 下载包提供的新版 `MouseHome.ini`。
+**冷却时间：** 每次成功归位后，MouseHome 会在设定的分钟数内暂停手势识别。冷却期间鼠标仍可正常移动、点击和滚动，只是不再触发自动归位。冷却从光标成功归位时开始计时，并与归位后的短暂移动锁定时间重叠。设置为 `0` 可以关闭冷却；最大可设置为 1440 分钟（24 小时）。默认值为 60 分钟，可根据实际使用频率调整。
+
+**从 v0.5.0 升级：** 旧参数 `MinReversals`、`MinSwingPixels` 和 `MinPathPixels` 不再使用。新版本读取 `MinCycles`、`MinAxisSwingPixels` 和 `MinTotalPathPixels`；旧配置文件如果没有这些新参数，会采用新版本内置默认值。建议使用随 v0.5.2 下载包提供的新版 `MouseHome.ini`。
 
 ## 从源码构建
 
@@ -70,7 +73,7 @@ MouseHome 使用 C 语言和 Windows API 编写，没有第三方运行时依赖
 
 MouseHome 是一个轻量的个人工具，目前以公开源码和 Windows x64 构建产物的形式分享。
 
-**当前开发版本：v0.5.1**
+**当前开发版本：v0.5.2**
 
 ## 许可协议
 

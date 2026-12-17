@@ -24,6 +24,7 @@ typedef struct {
     double minTotalPathPixels;
     double minAxisSwingPixels;
     int minCycles;
+    DWORD cooldownMinutes;
 } MOUSEHOME_CONFIG;
 
 typedef struct {
@@ -42,13 +43,15 @@ static MOUSEHOME_CONFIG g_config = {
     5.0,    /* MinVectorPixels */
     160.0,  /* MinTotalPathPixels */
     30.0,   /* MinAxisSwingPixels */
-    2       /* MinCycles */
+    2,      /* MinCycles */
+    60      /* CooldownMinutes */
 };
 
 typedef enum {
     STATE_LISTENING = 0,
     STATE_TAKEOVER,
-    STATE_LOCKED
+    STATE_LOCKED,
+    STATE_COOLDOWN
 } MOUSEHOME_STATE;
 
 static HHOOK g_mouseHook = NULL;
@@ -56,6 +59,7 @@ static DWORD g_threadId = 0;
 static MOUSEHOME_STATE g_state = STATE_LISTENING;
 
 static ULONGLONG g_unlockAt = 0;
+static ULONGLONG g_cooldownUntil = 0;
 static UINT_PTR g_timerId = 0;
 
 /* Gesture sampling data. */
@@ -113,7 +117,7 @@ static void CreateDefaultConfigFile(const wchar_t *path)
 {
     static const char defaultConfig[] =
         "\xEF\xBB\xBF"
-        "; MouseHome v0.5.1 配置文件\n"
+        "; MouseHome v0.5.2 配置文件\n"
         "; 修改参数后保存文件，并重新启动 MouseHome。\n"
         "; 超出允许范围的数值将自动使用程序默认值。\n"
         "\n"
@@ -135,7 +139,11 @@ static void CreateDefaultConfigFile(const wchar_t *path)
         "\n"
         "[Behavior]\n"
         "; 鼠标归位成功后暂时锁定移动的时长，单位：毫秒（100-10000）。\n"
-        "LockDurationMs=1000\n";
+        "LockDurationMs=1000\n"
+        "\n"
+        "; 每次成功归位后的识别冷却时间，单位：分钟（0-1440）。0 表示关闭冷却。\n"
+        "; 冷却期间鼠标可正常移动，但不会再次触发自动归位。\n"
+        "CooldownMinutes=60\n";
 
     HANDLE file;
     DWORD bytesToWrite;
@@ -279,6 +287,10 @@ static void LoadConfig(void)
     g_config.lockDurationMs = (DWORD)ReadLongSetting(
         configPath, L"Behavior", L"LockDurationMs",
         L"1000", 1000, 100, 10000);
+
+    g_config.cooldownMinutes = (DWORD)ReadLongSetting(
+        configPath, L"Behavior", L"CooldownMinutes",
+        L"60", 60, 0, 1440);
 }
 
 
@@ -329,17 +341,30 @@ static void ResetGesture(void)
 }
 
 
-static void ReleaseLockIfExpired(void)
+static void UpdateStateIfExpired(void)
 {
-    if (g_state == STATE_LOCKED &&
-        GetTickCount64() >= g_unlockAt) {
+    ULONGLONG now = GetTickCount64();
 
+    if (g_state == STATE_LOCKED && now >= g_unlockAt) {
         if (g_timerId != 0) {
             KillTimer(NULL, g_timerId);
             g_timerId = 0;
         }
 
+        ResetGesture();
+
+        /* Cooldown begins when centering succeeds; the short lock overlaps it. */
+        if (g_config.cooldownMinutes > 0 && now < g_cooldownUntil) {
+            g_state = STATE_COOLDOWN;
+        } else {
+            g_state = STATE_LISTENING;
+            g_cooldownUntil = 0;
+        }
+    }
+
+    if (g_state == STATE_COOLDOWN && now >= g_cooldownUntil) {
         g_state = STATE_LISTENING;
+        g_cooldownUntil = 0;
         ResetGesture();
     }
 }
@@ -609,7 +634,7 @@ static LRESULT CALLBACK LowLevelMouseProc(
 
         /* Check the deadline here as well as WM_TIMER.
            This prevents a busy message queue from extending the lock. */
-        ReleaseLockIfExpired();
+        UpdateStateIfExpired();
 
         /* Our own centering event must pass through the hook. */
         if (ourInjectedMove) {
@@ -623,6 +648,11 @@ static LRESULT CALLBACK LowLevelMouseProc(
                 return 1;
 
             /* Button clicks and wheel input are not blocked. */
+            return CallNextHookEx(g_mouseHook, code, wParam, lParam);
+        }
+
+        /* During cooldown, movement passes through but is not gesture-tested. */
+        if (g_state == STATE_COOLDOWN) {
             return CallNextHookEx(g_mouseHook, code, wParam, lParam);
         }
 
@@ -678,7 +708,7 @@ int WINAPI WinMain(
         MessageBox(
             NULL,
             TEXT("Could not register Ctrl + Alt + F12."),
-            TEXT("MouseHome v0.5.1 startup error"),
+            TEXT("MouseHome v0.5.2 startup error"),
             MB_OK | MB_ICONERROR);
         return 1;
     }
@@ -704,7 +734,7 @@ int WINAPI WinMain(
         MessageBox(
             NULL,
             errorText,
-            TEXT("MouseHome v0.5.1 startup error"),
+            TEXT("MouseHome v0.5.2 startup error"),
             MB_OK | MB_ICONERROR);
 
         UnregisterHotKey(NULL, HOTKEY_ID);
@@ -726,9 +756,25 @@ int WINAPI WinMain(
 
             if (MoveCursorToMonitorCenter()) {
 
-                /* Start the lock period only after SendInput succeeds. */
-                g_unlockAt =
-                    GetTickCount64() + (ULONGLONG)g_config.lockDurationMs;
+                /*
+                   Start the movement lock and optional cooldown only after
+                   the cursor has been centered successfully.
+                */
+                {
+                    ULONGLONG centeredAt = GetTickCount64();
+
+                    g_unlockAt =
+                        centeredAt + (ULONGLONG)g_config.lockDurationMs;
+
+                    if (g_config.cooldownMinutes > 0) {
+                        g_cooldownUntil = centeredAt +
+                            (ULONGLONG)g_config.cooldownMinutes *
+                            60ULL * 1000ULL;
+                    } else {
+                        g_cooldownUntil = 0;
+                    }
+                }
+
                 g_state = STATE_LOCKED;
 
                 /*
@@ -754,7 +800,7 @@ int WINAPI WinMain(
             g_timerId != 0 &&
             message.wParam == g_timerId) {
 
-            ReleaseLockIfExpired();
+            UpdateStateIfExpired();
         }
     }
 
