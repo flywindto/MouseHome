@@ -1,9 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <math.h>
 
 #define WM_MOUSEHOME_CENTER (WM_APP + 1)
 #define HOTKEY_ID 1
+
 #define LOCK_DURATION_MS 1000
 #define GESTURE_WINDOW_MS 650
 #define MIN_VECTOR_PIXELS 8.0
@@ -11,12 +11,17 @@
 #define MIN_REVERSALS 4
 #define REVERSAL_DOT_THRESHOLD -0.65
 
+typedef enum {
+    STATE_LISTENING = 0,
+    STATE_CENTER_PENDING,
+    STATE_LOCKED
+} MOUSEHOME_STATE;
+
 static HHOOK g_mouseHook = NULL;
 static DWORD g_threadId = 0;
-static ULONGLONG g_lockUntil = 0;
-static BOOL g_centerPending = FALSE;
-static int g_centerX = 0, g_centerY = 0;
-static ULONGLONG g_centerEventUntil = 0;
+static MOUSEHOME_STATE g_state = STATE_LISTENING;
+static ULONGLONG g_unlockAt = 0;
+
 static BOOL g_haveAnchor = FALSE;
 static POINT g_anchor = {0, 0};
 static BOOL g_havePreviousVector = FALSE;
@@ -35,11 +40,25 @@ static void ResetGesture(void)
     g_gestureStart = 0;
 }
 
-static BOOL CenterCursorOnCurrentMonitor(void)
+static BOOL IsButtonRelease(WPARAM message)
+{
+    return message == WM_LBUTTONUP ||
+           message == WM_RBUTTONUP ||
+           message == WM_MBUTTONUP ||
+           message == WM_XBUTTONUP;
+}
+
+/* Move the pointer using SendInput. Its injected event is explicitly
+   distinguishable from physical mouse input in the low-level hook. */
+static BOOL MoveCursorToMonitorCenter(void)
 {
     POINT cursor;
     HMONITOR monitor;
     MONITORINFO info;
+    INPUT input;
+    LONG virtualLeft, virtualTop, virtualWidth, virtualHeight;
+    LONG targetX, targetY;
+    DWORD absoluteX, absoluteY;
 
     if (!GetCursorPos(&cursor))
         return FALSE;
@@ -48,31 +67,50 @@ static BOOL CenterCursorOnCurrentMonitor(void)
     ZeroMemory(&info, sizeof(info));
     info.cbSize = sizeof(info);
 
-    if (GetMonitorInfo(monitor, &info)) {
-        int x = info.rcMonitor.left +
-                (info.rcMonitor.right - info.rcMonitor.left) / 2;
-        int y = info.rcMonitor.top +
-                (info.rcMonitor.bottom - info.rcMonitor.top) / 2;
-        if (!SetCursorPos(x, y))
-            return FALSE;
+    if (!GetMonitorInfo(monitor, &info))
+        return FALSE;
 
-        /* Let the matching cursor-position event through even if Windows
-           does not mark SetCursorPos as injected on this system. */
-        g_centerX = x;
-        g_centerY = y;
-        g_centerEventUntil = GetTickCount64() + 150;
-        return TRUE;
-    }
-    return FALSE;
+    targetX = info.rcMonitor.left +
+              (info.rcMonitor.right - info.rcMonitor.left) / 2;
+    targetY = info.rcMonitor.top +
+              (info.rcMonitor.bottom - info.rcMonitor.top) / 2;
+
+    virtualLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    virtualTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    virtualWidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    virtualHeight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+
+    if (virtualWidth <= 1 || virtualHeight <= 1)
+        return FALSE;
+
+    absoluteX = (DWORD)(((targetX - virtualLeft) * 65535LL) /
+                        (virtualWidth - 1));
+    absoluteY = (DWORD)(((targetY - virtualTop) * 65535LL) /
+                        (virtualHeight - 1));
+
+    ZeroMemory(&input, sizeof(input));
+    input.type = INPUT_MOUSE;
+    input.mi.dx = (LONG)absoluteX;
+    input.mi.dy = (LONG)absoluteY;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE |
+                       MOUSEEVENTF_ABSOLUTE |
+                       MOUSEEVENTF_VIRTUALDESK;
+
+    return SendInput(1, &input, sizeof(input)) == 1;
 }
 
-static void BeginLockAndCenter(void)
+static void BeginTakeover(void)
 {
-    /* Do not start the lock until centering has actually succeeded. */
-    g_centerPending = TRUE;
+    /* State changes FIRST: physical mouse input is blocked immediately. */
+    g_state = STATE_CENTER_PENDING;
     ResetGesture();
-    if (!PostThreadMessage(g_threadId, WM_MOUSEHOME_CENTER, 0, 0))
-        g_centerPending = FALSE;
+
+    /* The message thread performs the programmatic centering operation. */
+    if (!PostThreadMessage(g_threadId, WM_MOUSEHOME_CENTER, 0, 0)) {
+        /* Fail safe: do not leave the user's mouse permanently locked. */
+        g_state = STATE_LISTENING;
+        ResetGesture();
+    }
 }
 
 static void ProcessPhysicalMove(int x, int y)
@@ -114,7 +152,8 @@ static void ProcessPhysicalMove(int x, int y)
 
     if (g_havePreviousVector) {
         double dot = dx * g_prevVX + dy * g_prevVY;
-        double previousLength = sqrt(g_prevVX * g_prevVX + g_prevVY * g_prevVY);
+        double previousLength =
+            sqrt(g_prevVX * g_prevVX + g_prevVY * g_prevVY);
 
         if (previousLength > 0.0 &&
             dot < REVERSAL_DOT_THRESHOLD * length * previousLength) {
@@ -129,34 +168,36 @@ static void ProcessPhysicalMove(int x, int y)
     if (g_reversals >= MIN_REVERSALS &&
         g_pathLength >= MIN_PATH_PIXELS &&
         now - g_gestureStart <= GESTURE_WINDOW_MS) {
-        BeginLockAndCenter();
+        BeginTakeover();
     }
 }
 
-static LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam)
+static LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM wParam,
+                                           LPARAM lParam)
 {
     if (code == HC_ACTION) {
-        const MSLLHOOKSTRUCT *eventInfo = (const MSLLHOOKSTRUCT *)lParam;
+        const MSLLHOOKSTRUCT *eventInfo =
+            (const MSLLHOOKSTRUCT *)lParam;
         ULONGLONG now = GetTickCount64();
-        BOOL injected = (eventInfo->flags & LLMHF_INJECTED) != 0;
 
-        if (injected)
+        /* Program-generated SendInput event: allow it through the lock. */
+        if (eventInfo->flags & LLMHF_INJECTED)
             return CallNextHookEx(g_mouseHook, code, wParam, lParam);
 
-        /* Ignore gesture recognition while the center request is queued. */
-        if (g_centerPending)
-            return CallNextHookEx(g_mouseHook, code, wParam, lParam);
+        /* Complete the one-second lock, measured from successful centering. */
+        if (g_state == STATE_LOCKED && now >= g_unlockAt) {
+            g_state = STATE_LISTENING;
+            ResetGesture();
+        }
 
-        /* Let the actual centering event pass, then freeze physical movement. */
-        if (wParam == WM_MOUSEMOVE &&
-            now <= g_centerEventUntil &&
-            eventInfo->pt.x == g_centerX && eventInfo->pt.y == g_centerY)
-            return CallNextHookEx(g_mouseHook, code, wParam, lParam);
-
-        /* Freeze physical pointer movement for one second after centering.
-           Clicks and wheel input remain available. */
-        if (now < g_lockUntil && wParam == WM_MOUSEMOVE)
+        /* Strict takeover: block physical mouse input while centering
+           and throughout the one-second hold. Let button-up events through
+           so a button held at trigger time cannot remain logically stuck. */
+        if (g_state == STATE_CENTER_PENDING || g_state == STATE_LOCKED) {
+            if (IsButtonRelease(wParam))
+                return CallNextHookEx(g_mouseHook, code, wParam, lParam);
             return 1;
+        }
 
         if (wParam == WM_MOUSEMOVE) {
             ProcessPhysicalMove(eventInfo->pt.x, eventInfo->pt.y);
@@ -179,7 +220,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previousInstance,
     (void)showCommand;
 
     g_threadId = GetCurrentThreadId();
-    RegisterHotKey(NULL, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F12);
+
+    /* Keyboard emergency exit remains available during mouse takeover. */
+    RegisterHotKey(NULL, HOTKEY_ID,
+                   MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F12);
+
     PeekMessage(&message, NULL, WM_USER, WM_USER, PM_NOREMOVE);
 
     g_mouseHook = SetWindowsHookEx(WH_MOUSE_LL, LowLevelMouseProc,
@@ -194,9 +239,15 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previousInstance,
             break;
 
         if (message.message == WM_MOUSEHOME_CENTER) {
-            if (CenterCursorOnCurrentMonitor())
-                g_lockUntil = GetTickCount64() + LOCK_DURATION_MS;
-            g_centerPending = FALSE;
+            if (MoveCursorToMonitorCenter()) {
+                /* Start the one-second timer ONLY after centering succeeds. */
+                g_unlockAt = GetTickCount64() + LOCK_DURATION_MS;
+                g_state = STATE_LOCKED;
+            } else {
+                /* Centering failed: immediately return control to the user. */
+                g_state = STATE_LISTENING;
+                ResetGesture();
+            }
         }
     }
 
